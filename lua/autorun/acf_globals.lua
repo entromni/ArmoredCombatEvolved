@@ -498,6 +498,7 @@ if SERVER then
     include("acf/server/sv_acfballistics.lua")
     include("acf/server/sv_contraption.lua")
     include("acf/server/sv_heat.lua")
+    include("acf/server/sv_irst_model.lua")
     include("acf/server/sv_crewseat_base.lua")
     include("acf/server/sv_legality.lua")
     include("acf/server/sv_acfpermission.lua")

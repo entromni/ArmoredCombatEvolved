@@ -4,9 +4,8 @@ AddCSLuaFile("shared.lua")
 include("shared.lua")
 
 local deg, acos = math.deg, math.acos
-local min, Clamp = math.min, math.Clamp
+local Clamp = math.Clamp
 local insert = table.insert
-local Rand = math.Rand
 local TraceHull = util.TraceHull
 local RadarTable = ACE.Weapons.Radars
 
@@ -25,19 +24,23 @@ function ENT:Initialize()
 	self.Outputs = WireLib.CreateOutputs( self, {
 		"Detected (Returns 1 if the IRST is detecting at least one target)",
 		"Angle (Returns an array of angles towards the detected targets) [ARRAY]",
-		"EffHeat (Returns an array of the temperature of the detected targets) [ARRAY]",
-		"ID (Returns an array of unique IDs for each target that can be used to track a specific contraption) [ARRAY]"
+		"EffHeat (Returns an array of the hottest temperature seen on each detected target) [ARRAY]",
+		"ID (Returns an array of unique IDs for each target that can be used to track a specific contraption) [ARRAY]",
+		"SNR (Returns an array of signal to noise ratios of the detected targets) [ARRAY]",
+		"AngleSigma (Returns an array of the 1-sigma noise in degrees of each raw angle measurement) [ARRAY]"
 	})
 
 	self.OutputData = {
 		Detected		= 0,
 		Angle			= {},
 		EffHeat			= {},
-		ID				= {}
+		ID				= {},
+		SNR				= {},
+		AngleSigma		= {}
 	}
 
 	self.Heat               = ACE.AmbientTemp
-	self.HeatAboveAmbient   = 10 -- Targets below this temperature above ambient will be ignored
+	self.HeatAboveAmbient   = 10 -- Passed to ACE.InfraredHeatFromProp
 
 	self.MinViewCone        = 2
 
@@ -47,24 +50,8 @@ function ENT:Initialize()
 
 	self.TargetDetected		= false
 
-	self.MaxInaccuracy = 60 --The starting and max detection inaccuracy of targets
-	self.MaxAccuracyOutsideSweetspot = 15
-	self.MinInaccuracy = 2
-
-	--Deg/s of inaccuracy reduced per second as the IRST dials in.
-	self.ResolveSpeedBase = 0.04
-	--Targets near the center are resolved fastest and at the highest resolution
-	self.SweetspotResolveSpeedMul = 2
-	--Hotter targets resolve faster. Every 100C, multiple by this value.
-	self.HeatResolveMul = 1
-	self.HeatRegionMul = 8 --Every 100C adds another multiple of the regionsize
-
-	self.BaseOuterDetectionCone = 3 --Base max conesize of IRST. Heat will increase the region this can see.
-
-	--The Inner and more accurate detection area of the IRST
-	self.BaseSweetSpotSize = 7
-
-	self.IRResolution = {}
+	self.Tracks = {}
+	self.NextDebugPrint = 0
 	self:SetActive(ACE_GetDefaultActiveInputState(self))
 	self:UpdateOverlayText()
 
@@ -78,6 +65,13 @@ function ACE_MakeIRST(Owner, Pos, Angle, Id)
 
 	local radar = RadarTable[Id]
 	if not radar then return false end
+
+	for _, Field in ipairs(ACE.IRSTModel.SpecFields) do
+		if not isnumber(radar[Field]) then
+			ErrorNoHalt("[ACE | ERROR]- IRST definition " .. Id .. " is missing numeric field " .. Field .. "\n")
+			return false
+		end
+	end
 
 	local IRST = ents.Create("ace_irst")
 
@@ -93,6 +87,11 @@ function ACE_MakeIRST(Owner, Pos, Angle, Id)
 		IRST.Cone				= IRST.ICone
 		IRST.MaxViewCone        = IRST.ICone
 		IRST.ACEPoints			= radar.acepoints or 0.9
+
+		IRST.Spec = {}
+		for _, Field in ipairs(ACE.IRSTModel.SpecFields) do
+			IRST.Spec[Field] = radar[Field]
+		end
 
 		IRST.Id					= Id
 		IRST.Class				= radar.class
@@ -169,11 +168,17 @@ function ENT:SetActive(active)
 		WireLib.TriggerOutput( self, "Angle", {} )
 		WireLib.TriggerOutput( self, "EffHeat", {} )
 		WireLib.TriggerOutput( self, "ID", {} )
+		WireLib.TriggerOutput( self, "SNR", {} )
+		WireLib.TriggerOutput( self, "AngleSigma", {} )
+
+		self.Tracks = {}
 
 		self.OutputData.Detected = 0
 		self.OutputData.Angle = {}
 		self.OutputData.EffHeat = {}
 		self.OutputData.ID = {}
+		self.OutputData.SNR = {}
+		self.OutputData.AngleSigma = {}
 
 		self.Heat = ACE.AmbientTemp
 	end
@@ -183,7 +188,7 @@ function ENT:SetActive(active)
 end
 
 local function GetAngleBetweenVectors(v1, v2)
-	return deg(acos(v1:Dot(v2)))
+	return deg(acos(Clamp(v1:Dot(v2), -1, 1)))
 end
 
 local LOSTraceData = {
@@ -192,221 +197,187 @@ local LOSTraceData = {
 	maxs = vector_origin,
 }
 
-function ENT:CleanupIRTracks()
-	local RemovalThreshold = self.MaxInaccuracy
-	local IDsToRemove = {}
+local UNITS_PER_METER = 39.37
 
-	-- Collect IDs that need removal
-	for ID, Resolution in pairs(self.IRResolution) do
-		Resolution = Resolution + 10
-		if Resolution > RemovalThreshold then
-			table.insert(IDsToRemove, ID)
-		else
-			self.IRResolution[ID] = Resolution
+local DebugCvar = CreateConVar("ace_irst_debug", "0", FCVAR_NONE, "Print IRST signal values once per second.", 0, 1)
+
+local function VisibleArea(Ent, Direction)
+	local Size = (Ent:OBBMaxs() - Ent:OBBMins()) / UNITS_PER_METER
+
+	return ACE.IRSTModel.ProjectedBoxArea(Size, Ent:GetForward(), Ent:GetRight(), Ent:GetUp(), Direction)
+end
+
+-- Adds up the contrast intensity of a set of { [Entity] = temperature } heat sources.
+-- Returns total intensity, intensity weighted position, hottest temperature and total emitting area.
+-- Self shadowing and overlap between sources are not modelled.
+local function MeasureSources(Sources, SelfPos)
+	local Total, Hottest, Area = 0, ACE.AmbientTemp, 0
+	local WeightedPos = Vector(0, 0, 0)
+
+	for Ent, Temperature in pairs(Sources) do
+		local Pos = Ent:WorldSpaceCenter()
+		local EntArea = VisibleArea(Ent, (Pos - SelfPos):GetNormalized())
+		local Intensity = ACE.IRSTModel.RadiantIntensity(EntArea, Temperature, ACE.AmbientTemp)
+
+		if Intensity > 0 then
+			Total = Total + Intensity
+			WeightedPos = WeightedPos + Pos * Intensity
+			Area = Area + EntArea
+			Hottest = math.max(Hottest, Temperature)
 		end
 	end
 
-	-- Remove outdated elements after collecting IDs
-	for _, ID in ipairs(IDsToRemove) do
-		self.IRResolution[ID] = nil
+	if Total <= 0 then return 0 end
+
+	return Total, WeightedPos / Total, Hottest, Area
+end
+
+-- Every entity on the contraption that has a temperature, plus motion heating on the baseplate.
+local function ContraptionSources(Contraption, Base, HeatAboveAmbient)
+	local Sources = {}
+
+	for _, Ent in ipairs(Contraption:GetACEHotEnts() or {}) do
+		if IsValid(Ent) then
+			Sources[Ent] = math.max(Ent.Heat, ACE.AmbientTemp)
+		end
 	end
 
+	local BasePhys = Base:GetPhysicsObject()
+
+	if IsValid(BasePhys) and BasePhys:IsMoveable() then
+		local MotionHeat = ACE.InfraredHeatFromProp(Base, HeatAboveAmbient)
+
+		if MotionHeat > 0 then
+			Sources[Base] = (Sources[Base] or ACE.AmbientTemp) + MotionHeat
+		end
+	end
+
+	return Sources
+end
+
+-- Measures one candidate and appends it to Results if the sensor can detect it.
+function ENT:DetectTarget(Key, ID, Sources, Frame, Results)
+	local Spec = self.Spec
+	local Model = ACE.IRSTModel
+
+	local Intensity, Pos, Hottest, Area = MeasureSources(Sources, Frame.Pos)
+	if Intensity <= 0 then return end
+
+	local PosDiff = Pos - Frame.Pos
+	local Direction = PosDiff:GetNormalized()
+
+	if GetAngleBetweenVectors(Direction, Frame.Forward) >= self.Cone then return end
+
+	local Distance = PosDiff:Length()
+	local Range = Distance / UNITS_PER_METER
+	local SNR = Model.SignalToNoise(Intensity, Range, Spec.noiseirradiance)
+
+	if SNR < Spec.detectionsnr then return end
+
+	LOSTraceData.start = Frame.Pos
+	LOSTraceData.endpos = Pos
+
+	if TraceHull(LOSTraceData).Hit then return end
+
+	local Sigma = Model.AngleNoise(Spec.angularresolution, SNR)
+	local SigmaRad = math.rad(Sigma)
+
+	-- Two perpendicular axes across the line of sight
+	local Across = Direction:Angle()
+	local Right, Up = Across:Right(), Across:Up()
+
+	local Measured = (Direction + Right * (Model.Gaussian() * SigmaRad) + Up * (Model.Gaussian() * SigmaRad)):GetNormalized()
+
+	local Entry = self.Tracks[Key]
+
+	if not Entry then
+		local BiasRad = math.rad(Spec.calibrationerror)
+		Entry = { BiasX = Model.Gaussian() * BiasRad, BiasY = Model.Gaussian() * BiasRad }
+		self.Tracks[Key] = Entry
+	end
+
+	Entry.State = Model.UpdateTrack(Entry.State, Measured, SigmaRad ^ 2, math.rad(Spec.trackacceleration), Frame.Time)
+	Entry.LastSeen = Frame.Time
+
+	local Reported = (Entry.State.direction + Right * Entry.BiasX + Up * Entry.BiasY):GetNormalized()
+
+	-- Same sign convention as before: the negated local angle towards the target
+	local FinalAngle = -self:WorldToLocalAngles(Reported:Angle())
+	FinalAngle.r = 0
+
+	debugoverlay.Line(Frame.Pos, Pos, 0.2, Color(255, 0, 0))
+	debugoverlay.Line(Frame.Pos, Frame.Pos + Reported * Distance, 0.2, Color(0, 255, 0))
+
+	if Frame.Debug then
+		local ErrorDeg = GetAngleBetweenVectors(Reported, Direction)
+
+		print(string.format("[ACE IRST %d] ID %d  range %.0f m  area %.2f m^2  hottest %.0f C  intensity %.1f W/sr  SNR %.1f  noise %.3f deg  error %.3f deg",
+			self:EntIndex(), ID, Range, Area, Hottest, Intensity, SNR, Sigma, ErrorDeg))
+	end
+
+	local InsertionIndex = ACE_GetBinaryInsertIndex(Results.Distances, Distance)
+
+	insert(Results.Distances, InsertionIndex, Distance)
+	insert(Results.Angle, InsertionIndex, FinalAngle)
+	insert(Results.EffHeat, InsertionIndex, Hottest)
+	insert(Results.ID, InsertionIndex, ID)
+	insert(Results.SNR, InsertionIndex, SNR)
+	insert(Results.AngleSigma, InsertionIndex, Sigma)
+end
+
+function ENT:CleanupIRTracks(Time)
+	for Key, Entry in pairs(self.Tracks) do
+		if Time - Entry.LastSeen > self.Spec.trackmemory then
+			self.Tracks[Key] = nil
+		end
+	end
 end
 
 function ENT:ScanForContraptions()
-	self.TargetDetected = false
+	local Time = CurTime()
+	local Frame = {
+		Pos = self:GetPos(),
+		Forward = self:GetForward(),
+		Time = Time,
+		Debug = DebugCvar:GetBool() and Time >= self.NextDebugPrint
+	}
 
-	local Temperatures  = {}
-	local AngTable      = {}
-	local IDs			= {}
-	local Distances		= {}
+	if Frame.Debug then self.NextDebugPrint = Time + 1 end
 
+	local Results = { Distances = {}, Angle = {}, EffHeat = {}, ID = {}, SNR = {}, AngleSigma = {} }
 	local SelfContraption = self:CFW_GetContraption()
-	local SelfForward = self:GetForward()
-	local SelfPos = self:GetPos()
-	local MinTrackingHeat = ACE.AmbientTemp + self.HeatAboveAmbient
 
 	for Contraption in pairs(CFW.Contraptions) do
-
 		if Contraption == SelfContraption then continue end
 
-		local _, HottestEntityTemp = Contraption:GetACEHottestEntity()
-		HottestEntityTemp = HottestEntityTemp or 0
 		local Base = Contraption:GetACEBaseplate()
-
 		if not IsValid(Base) then continue end
 
-		local BasePhys = Base:GetPhysicsObject()
-		local BaseTemp = 0
+		local Sources = ContraptionSources(Contraption, Base, self.HeatAboveAmbient)
 
-		if IsValid(BasePhys) and BasePhys:IsMoveable() then
-			BaseTemp = ACE_InfraredHeatFromProp(Base, self.HeatAboveAmbient)
-		end
-
-		local Pos
-		if not Contraption.aceEntities or (HottestEntityTemp and BaseTemp > HottestEntityTemp) then
-			Pos = Base:GetPos()
-		else
-			Pos = Contraption:GetACEHeatPosition()
-		end
-		local PosDiff = Pos - SelfPos
-		local Distance = PosDiff:Length()
-
-		local Heat = BaseTemp + math.max(ACE.AmbientTemp,HottestEntityTemp)
-
-		--0x heat @ 2400m
-		--0.25x heat @ 1800m
-		--0.5x heat @ 1200m
-		--0.75x heat @ 600m
-		--1.0x heat @ 0m
-		local HeatMulFromDist = 1 - min(Distance / 94488, 1) -- 39.37 * 2400 = 94488
-		Heat = Heat * HeatMulFromDist
-
-		local AngleFromTarget = GetAngleBetweenVectors(PosDiff:GetNormalized(), SelfForward)
-
-		LOSTraceData.start = SelfPos
-		LOSTraceData.endpos = Pos
-
-		-- Gate the LOS trace behind the cheap cone/heat check (as ace_trackingradar/ace_searchradar
-		-- do): the `and` short-circuits, so only in-cone, hot-enough contraptions get a TraceHull
-		-- instead of tracing every contraption on the server each think.
-		if AngleFromTarget < self.Cone and Heat > MinTrackingHeat and not TraceHull(LOSTraceData).Hit then
-
-			local RegionMul = 1 + (Heat / 100) * self.HeatRegionMul
-			local ResolveMul = 1 + 1 + (Heat / 100) * self.HeatResolveMul
-
-			local OuterDetectRegion = self.BaseOuterDetectionCone * RegionMul
-			local InnerDetectRegion = self.BaseSweetSpotSize-- * RegionMul
-
-			local ClampMin = self.MaxAccuracyOutsideSweetspot
-
-			if AngleFromTarget < InnerDetectRegion then
-				debugoverlay.Line(SelfPos, Pos, 0.2, Color(255, 0, 0))
-				ResolveMul = ResolveMul * self.SweetspotResolveSpeedMul
-				ClampMin = self.MinInaccuracy
-			elseif AngleFromTarget < OuterDetectRegion then
-				debugoverlay.Line(SelfPos, Pos, 0.2, Color(255, 153, 0))
-			else --Target too far from sensor to be detected
-				continue
-			end
-
-			self.TargetDetected = true
-
-			local Index = ACE_GetContraptionIndex(Contraption)
-
-			self.IRResolution[Index] = Clamp((self.IRResolution[Index] or self.MaxInaccuracy) - self.ResolveSpeedBase / self.ThinkDelay * ResolveMul - 10, ClampMin, self.MaxInaccuracy) --10 is to prevent decay from occuring if actively tracking the target
-
-			--print(self.IRResolution[Index])
-
-			local AngleError = Angle(Rand(-1, 1), Rand(-1, 1)) * self.IRResolution[Index]
-			local FinalAngle = -self:WorldToLocalAngles(PosDiff:Angle()) + AngleError
-
-			local debugDir = self:LocalToWorldAngles(-FinalAngle):Forward()
-
-			debugoverlay.Line(SelfPos, SelfPos + debugDir * Distance, 0.2, Color(0, 255, 0))
-
-			FinalAngle.r = 0
-
-			local InsertionIndex = ACE_GetBinaryInsertIndex(Distances, Distance)
-
-			insert(Distances, InsertionIndex, Distance)
-			insert(AngTable, InsertionIndex, FinalAngle)
-			insert(Temperatures, InsertionIndex, Heat)
-			insert(IDs, InsertionIndex, Index)
-		end
+		self:DetectTarget(Contraption, ACE_GetContraptionIndex(Contraption), Sources, Frame, Results)
 	end
 
 	local Creatures = player.GetAll()
-	table.Merge(Creatures,ents.FindByClass( "npc_*" ))
+	table.Add(Creatures, ents.FindByClass("npc_*"))
 
-	for _, Ply in ipairs(Creatures) do
+	for _, Creature in ipairs(Creatures) do
+		if not IsValid(Creature) then continue end
 
-		if not IsValid(Ply) then continue end
-
-		local Pos = Ply:EyePos()
-
-		local PosDiff = Pos - SelfPos
-		local Distance = PosDiff:Length()
-
-		local Heat = 38 --A bit hotter than a person but it helps the optics
-
-		local AngleFromTarget = GetAngleBetweenVectors(PosDiff:GetNormalized(), SelfForward)
-
-		LOSTraceData.start = SelfPos
-		LOSTraceData.endpos = Pos
-
-		-- Gate the LOS trace behind the cone check (see the contraption loop above): the `and`
-		-- short-circuits, so only players within the view cone get a TraceHull.
-		if AngleFromTarget < self.Cone and not TraceHull(LOSTraceData).Hit then
-
-			local RegionMul = 1 + (Heat / 100) * self.HeatRegionMul
-			local ResolveMul = 1 + (Heat / 100) * self.HeatResolveMul
-
-			local OuterDetectRegion = self.BaseOuterDetectionCone * RegionMul
-			local InnerDetectRegion = self.BaseSweetSpotSize-- * RegionMul
-
-			local ClampMin = self.MaxAccuracyOutsideSweetspot
-
-			if AngleFromTarget < InnerDetectRegion then
-				debugoverlay.Line(SelfPos, Pos, 0.2, Color(255, 0, 0))
-				ResolveMul = ResolveMul * self.SweetspotResolveSpeedMul
-				ClampMin = self.MinInaccuracy
-			elseif AngleFromTarget < OuterDetectRegion then
-				debugoverlay.Line(SelfPos, Pos, 0.2, Color(255, 153, 0))
-			else --Target too far from sensor to be detected
-				continue
-			end
-
-			self.TargetDetected = true
-			local Index = "Nil"--Ply:Nick()
-			self.IRResolution[Index] = Clamp((self.IRResolution[Index] or self.MaxInaccuracy) - self.ResolveSpeedBase / self.ThinkDelay * ResolveMul - 10, ClampMin, self.MaxInaccuracy) --10 is to prevent decay from occuring if actively tracking the target
-
-			--print(self.IRResolution[Index])
-
-			local AngleError = Angle(Rand(-1, 1), Rand(-1, 1)) * self.IRResolution[Index]
-			local FinalAngle = -self:WorldToLocalAngles(PosDiff:Angle()) + AngleError
-
-			local debugDir = self:LocalToWorldAngles(-FinalAngle):Forward()
-
-			debugoverlay.Line(SelfPos, SelfPos + debugDir * Distance, 0.2, Color(0, 255, 0))
-
-			FinalAngle.r = 0
-
-			local InsertionIndex = ACE_GetBinaryInsertIndex(Distances, Distance)
-
-			insert(Distances, InsertionIndex, Distance)
-			insert(AngTable, InsertionIndex, FinalAngle)
-			insert(Temperatures, InsertionIndex, Heat)
-			insert(IDs, InsertionIndex, -1)
-		end
+		self:DetectTarget(Creature, -1, { [Creature] = ACE.CreatureTemp }, Frame, Results)
 	end
 
+	self:CleanupIRTracks(Time)
 
-	self:CleanupIRTracks()
+	self.TargetDetected = #Results.ID > 0
 
 	local OutputData = self.OutputData
+	OutputData.Detected = self.TargetDetected and 1 or 0
+	WireLib.TriggerOutput( self, "Detected", OutputData.Detected )
 
-	if self.TargetDetected then
-		WireLib.TriggerOutput( self, "Detected", 1 )
-		WireLib.TriggerOutput( self, "Angle", AngTable )
-		WireLib.TriggerOutput( self, "EffHeat", Temperatures )
-		WireLib.TriggerOutput( self, "ID", IDs )
-
-
-		OutputData.Detected = 1
-		OutputData.Angle = AngTable
-		OutputData.EffHeat = Temperatures
-		OutputData.ID = IDs
-	else
-		WireLib.TriggerOutput( self, "Detected", 0 )
-		WireLib.TriggerOutput( self, "Angle", {} )
-		WireLib.TriggerOutput( self, "EffHeat", {} )
-		WireLib.TriggerOutput( self, "ID", {} )
-
-		OutputData.Detected = 0
-		OutputData.Angle = {}
-		OutputData.EffHeat = {}
-		OutputData.ID = {}
+	for _, Name in ipairs({ "Angle", "EffHeat", "ID", "SNR", "AngleSigma" }) do
+		OutputData[Name] = Results[Name]
+		WireLib.TriggerOutput( self, Name, Results[Name] )
 	end
 end
 
@@ -455,20 +426,6 @@ function ENT:UpdateOverlayText()
 	local txt = "Status: " .. status
 
 	txt = txt .. "\n\nView Cone: " .. math.Round(cone * 2, 2) .. " deg"
-
-	txt = txt .. "\nDetection Cone for each temperature: "
-	txt = txt .. "\nHuman - " .. math.Round(self.BaseOuterDetectionCone * 1 + (38 / 100) * self.HeatRegionMul, 1) .. " deg"
-	txt = txt .. "\n50C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (50 / 100) * self.HeatRegionMul, 1) .. " deg"
-
-	txt = txt .. "\n100C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (100 / 100) * self.HeatRegionMul, 1) .. " deg"
-
-	txt = txt .. "\n150C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (150 / 100) * self.HeatRegionMul, 1) .. " deg"
-
-	txt = txt .. "\n200C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (200 / 100) * self.HeatRegionMul, 1) .. " deg"
-
-	txt = txt .. "\n250C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (250 / 100) * self.HeatRegionMul, 1) .. " deg"
-
-	txt = txt .. "\n300C - " .. math.Round(self.BaseOuterDetectionCone * 1 + (300 / 100) * self.HeatRegionMul, 1) .. " deg"
 
 	if detected then
 		txt = txt .. "\n\nTarget Detected!"

@@ -12,5 +12,13 @@ ACE.DefineIRST("Small-IRST", {
 	class			= "DIR-IRST",
 	weight			= 400,
 	viewcone		= 15,				--sets the cone of this radar in degrees. this represents the half of the total cone, so 15 means 30 degrees in total
+
+	--Sensor specifications. These are game balance choices, not data from a real device.
+	noiseirradiance		= 5e-6,		--W/m^2. Noise equivalent irradiance. Lower is more sensitive.
+	detectionsnr		= 5,		--Minimum amplitude SNR to report a target.
+	angularresolution	= 1,		--Degrees. Scales the random angle noise.
+	calibrationerror	= 0.1,		--Degrees, 1-sigma per axis. Fixed bias per track that does not average out.
+	trackacceleration	= 5,		--Deg/s^2, 1-sigma. Higher follows manoeuvres faster but smooths less.
+	trackmemory			= 1,		--Seconds a track is remembered after the target is lost.
 	acepoints = 450
 } )

@@ -7,6 +7,9 @@
 ------Ambient Temperature. Engine Heat will not be lower than this. In Celcius.
 ACE.AmbientTemp = 20
 
+------Apparent temperature of players and NPCs for IRST, in Celsius.
+ACE.CreatureTemp = 38
+
 ------How much the distance affects Heat detection for IR seeker? Higher => Less Heat detected at distant targets - Def: 1
 ACE.HeatDistanceLoss = 0.5
 
